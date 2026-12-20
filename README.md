@@ -5,7 +5,7 @@ Workflows de GitHub Actions reutilizables para los microservicios de bUkS (bloqu
 | Workflow | Para | Estado |
 |---|---|---|
 | `.github/workflows/node-service.yml` | Micros en Node (G5) | Listo |
-| `.github/workflows/django-service.yml` | Micros en Django (G1–G4) | Pendiente |
+| `.github/workflows/django-service.yml` | Micros en Django (G1–G4) | Listo |
 
 ## Qué hace `node-service.yml`
 
@@ -50,6 +50,53 @@ jobs:
 | `push-image` | `false` | Construir y subir la imagen a GHCR |
 
 El micro necesita en su `package.json` los scripts `test:in` y `test:out` (o pasar otros comandos) y leer la base de datos de `MONGODB_URI`.
+
+## Qué hace `django-service.yml`
+
+Igual que el de Node, con dos jobs:
+
+1. **Tests**: levanta MongoDB como servicio (usuario `ci` / `ci`) e instala las dependencias. Si no se indica `install-command`, usa `requirements-dev.txt`, si no `requirements.txt` y si no `pyproject.toml`. Después ejecuta `python manage.py check`, el lint si se ha indicado y las pruebas *in-process*. Si hay `out-of-process-command`, levanta el micro, espera a que `health-url` responda y lanza esas pruebas.
+2. **Imagen**: igual que en Node.
+
+Variables definidas durante los tests:
+
+| Variable | Valor |
+|---|---|
+| `ENV` | `ci` |
+| `MONGODB_URI` | `mongodb://ci:ci@localhost:27017/buks_ci?authSource=admin` |
+| `MONGODB_DB_NAME` | `buks_ci` |
+| `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS` | valores de CI |
+| `DB_NAME`, `DB_HOST`, `DB_ROOT_USERNAME`, `DB_ROOT_PASSWORD`, `DEBUG`, `ALLOWED_HOSTS` | **temporales**, para los micros que aún no leen `MONGODB_URI` |
+
+### Uso
+
+El `ci.yml` del micro es el mismo que en Node, cambiando el workflow y los parámetros:
+
+```yaml
+jobs:
+  ci:
+    uses: fis-library/ci/.github/workflows/django-service.yml@main
+    with:
+      push-image: ${{ github.event_name == 'push' }}
+      # Solo lo que difiera de los valores por defecto, p. ej.:
+      # python-version: "3.13"
+      # in-process-command: python -m pytest
+```
+
+### Parámetros
+
+| Parámetro | Por defecto | Qué es |
+|---|---|---|
+| `python-version` | `3.12` | Versión de Python |
+| `working-directory` | `.` | Carpeta del micro dentro del repositorio |
+| `install-command` | *(detección)* | Instalación de dependencias |
+| `lint-command` | *(vacío)* | Lint; vacío para omitirlo |
+| `in-process-command` | `python manage.py test` | Pruebas *in-process*; vacío para omitirlas |
+| `out-of-process-command` | *(vacío)* | Pruebas *out-of-process*; vacío para omitirlas |
+| `server-command` | `python manage.py runserver 0.0.0.0:8000 --noreload` | Cómo se levanta el micro para las *out-of-process* |
+| `health-url` | `http://localhost:8000/api/v1/health` | URL que se espera antes de las *out-of-process* |
+| `mongo-version` | `7` | Etiqueta de la imagen `mongo` |
+| `push-image` | `false` | Construir y subir la imagen a GHCR |
 
 ## Requisitos en la organización
 

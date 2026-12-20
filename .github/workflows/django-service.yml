@@ -1,0 +1,215 @@
+# Workflow reutilizable para los microservicios en Django (Django + django-mongodb-backend).
+# Bloque 5 de la infraestructura común. Uso y parámetros: README.md de este repositorio.
+name: Django service
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Versión de Python.
+        type: string
+        default: "3.12"
+      working-directory:
+        description: Carpeta del micro dentro del repositorio.
+        type: string
+        default: "."
+      install-command:
+        description: >-
+          Instalación de dependencias. Vacío para detectarla: requirements-dev.txt,
+          si no requirements.txt, si no pyproject.toml.
+        type: string
+        default: ""
+      lint-command:
+        description: Lint (p. ej. "ruff check ."). Vacío para omitirlo.
+        type: string
+        default: ""
+      in-process-command:
+        description: Pruebas de componente in-process. Vacío para omitirlas.
+        type: string
+        default: python manage.py test
+      out-of-process-command:
+        description: >-
+          Pruebas de componente out-of-process, con el micro ya levantado.
+          Vacío para omitirlas.
+        type: string
+        default: ""
+      server-command:
+        description: Cómo se levanta el micro para las pruebas out-of-process.
+        type: string
+        default: python manage.py runserver 0.0.0.0:8000 --noreload
+      health-url:
+        description: URL que debe responder 2xx antes de lanzar las pruebas out-of-process.
+        type: string
+        default: http://localhost:8000/api/v1/health
+      mongo-version:
+        description: Imagen de MongoDB que se levanta como servicio.
+        type: string
+        default: "7"
+      push-image:
+        description: Construir la imagen y subirla a GHCR (solo en push, nunca en PR).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    services:
+      mongo:
+        image: mongo:${{ inputs.mongo-version }}
+        ports:
+          - 27017:27017
+        env:
+          MONGO_INITDB_ROOT_USERNAME: ci
+          MONGO_INITDB_ROOT_PASSWORD: ci
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ENV: ci
+      PYTHONUNBUFFERED: "1"
+      MONGODB_URI: mongodb://ci:ci@localhost:27017/buks_ci?authSource=admin
+      MONGODB_DB_NAME: buks_ci
+      DJANGO_SECRET_KEY: ci-insecure-secret-key
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      DB_NAME: buks_ci
+      DB_HOST: localhost
+      DB_ROOT_USERNAME: ci
+      DB_ROOT_PASSWORD: ci
+      DEBUG: "False"
+      ALLOWED_HOSTS: localhost,127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            ${{ inputs.working-directory }}/requirements*.txt
+            ${{ inputs.working-directory }}/pyproject.toml
+
+      - name: Instalar dependencias
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: |
+          python -m pip install --upgrade pip
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ -f requirements-dev.txt ]; then
+            python -m pip install -r requirements-dev.txt
+          elif [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            python -m pip install .
+          else
+            echo "::error::No hay requirements-dev.txt, requirements.txt ni pyproject.toml."
+            exit 1
+          fi
+
+      - name: Comprobar configuración de Django
+        run: python manage.py check
+
+      - name: Lint
+        if: inputs.lint-command != ''
+        run: ${{ inputs.lint-command }}
+
+      - name: Pruebas in-process
+        if: inputs.in-process-command != ''
+        run: ${{ inputs.in-process-command }}
+
+      - name: Levantar el micro
+        if: inputs.out-of-process-command != ''
+        env:
+          SERVER_COMMAND: ${{ inputs.server-command }}
+          HEALTH_URL: ${{ inputs.health-url }}
+        run: |
+          nohup sh -c "$SERVER_COMMAND" > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS "$HEALTH_URL" > /dev/null; then
+              echo "Micro listo en $HEALTH_URL"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::El micro no respondió en $HEALTH_URL en 60 s."
+          cat "$RUNNER_TEMP/server.log"
+          exit 1
+
+      - name: Pruebas out-of-process
+        if: inputs.out-of-process-command != ''
+        run: ${{ inputs.out-of-process-command }}
+
+      - name: Log del micro
+        if: failure() && inputs.out-of-process-command != ''
+        run: cat "$RUNNER_TEMP/server.log" || true
+
+  image:
+    name: Imagen en GHCR
+    needs: test
+    if: inputs.push-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar Dockerfile
+        id: dockerfile
+        env:
+          DOCKERFILE: ${{ inputs.working-directory }}/Dockerfile
+        run: |
+          if [ -f "$DOCKERFILE" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No hay Dockerfile en $DOCKERFILE: no se construye la imagen."
+          fi
+
+      - name: Nombre de la imagen
+        if: steps.dockerfile.outputs.exists == 'true'
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.dockerfile.outputs.exists == 'true'
+
+      - uses: docker/login-action@v3
+        if: steps.dockerfile.outputs.exists == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Etiquetas
+        if: steps.dockerfile.outputs.exists == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern=v{{version}}
+
+      - uses: docker/build-push-action@v6
+        if: steps.dockerfile.outputs.exists == 'true'
+        with:
+          context: ${{ inputs.working-directory }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
