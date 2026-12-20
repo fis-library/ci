@@ -1,0 +1,138 @@
+# Workflow reutilizable para los microservicios en Node (Express + Mongoose).
+# Bloque 5 de la infraestructura común. Uso y parámetros: README.md de este repositorio.
+name: Node service
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Versión de Node.
+        type: string
+        default: "22"
+      working-directory:
+        description: Carpeta del micro dentro del repositorio.
+        type: string
+        default: "."
+      in-process-command:
+        description: Pruebas de componente in-process. Vacío para omitirlas.
+        type: string
+        default: npm run test:in
+      out-of-process-command:
+        description: Pruebas de componente out-of-process. Vacío para omitirlas.
+        type: string
+        default: npm run test:out
+      mongo-version:
+        description: Imagen de MongoDB que se levanta como servicio.
+        type: string
+        default: "7"
+      push-image:
+        description: Construir la imagen y subirla a GHCR (solo en push, nunca en PR).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    services:
+      mongo:
+        image: mongo:${{ inputs.mongo-version }}
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ENV: ci
+      MONGODB_URI: mongodb://localhost:27017/buks_ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Pruebas in-process
+        if: inputs.in-process-command != ''
+        run: ${{ inputs.in-process-command }}
+
+      - name: Pruebas out-of-process
+        if: inputs.out-of-process-command != ''
+        run: ${{ inputs.out-of-process-command }}
+
+  image:
+    name: Imagen en GHCR
+    needs: test
+    if: inputs.push-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar Dockerfile
+        id: dockerfile
+        env:
+          DOCKERFILE: ${{ inputs.working-directory }}/Dockerfile
+        run: |
+          if [ -f "$DOCKERFILE" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No hay Dockerfile en $DOCKERFILE: no se construye la imagen."
+          fi
+
+      - name: Nombre de la imagen
+        if: steps.dockerfile.outputs.exists == 'true'
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.dockerfile.outputs.exists == 'true'
+
+      - uses: docker/login-action@v3
+        if: steps.dockerfile.outputs.exists == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Etiquetas
+        if: steps.dockerfile.outputs.exists == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern=v{{version}}
+
+      - uses: docker/build-push-action@v6
+        if: steps.dockerfile.outputs.exists == 'true'
+        with:
+          context: ${{ inputs.working-directory }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
